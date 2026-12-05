@@ -1,0 +1,29 @@
+services:
+  video-preserve:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: conveyor-video-preserve:1.0.0
+    container_name: conveyor-video-preserve
+    # Bound to loopback by default; change to "8000:8000" for LAN access.
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      # Inside the container the app stores everything under /data, which is
+      # bind-mounted to ./data on the host (inspect ring/ and preserve/ there).
+      DATA_DIR: /data
+      # Demo profile: circular recording keeps the newest 6 segments and the
+      # preservation quota is 8 DISTINCT segment numbers. Tune for production,
+      # e.g. RING_KEEP_SEGMENTS=120 and PRESERVE_QUOTA_SEGMENTS=60.
+      RING_KEEP_SEGMENTS: "6"
+      PRESERVE_QUOTA_SEGMENTS: "8"
+      WINDOW_HALF: "2"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2); sys.exit(0 if r.status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      start_period: 8s
+      retries: 10

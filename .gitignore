@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Runtime data (local runs / bind-mounted Docker volume)
+/data/
+/data-local/
+.smoke-data/
+/tmp/
+
+# OS / editor
+.DS_Store
+*.swp
