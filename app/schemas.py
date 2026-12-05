@@ -20,3 +20,19 @@ class OrderCreateRequest(BaseModel):
         ge=1,
         description="Center/trigger segment number of the +/-2 preservation window.",
     )
+
+
+class OrderReviseRequest(BaseModel):
+    """Correct a wrong anchor on an already accepted preservation order.
+
+    The duty officer keeps the original order id but supplies the correct
+    segment number as ``new_anchor_seq``; the server replaces the order's
+    window with ``[new_anchor-2, new_anchor+2]``. The new anchor must point at
+    an already recorded segment and must not be used as another order's anchor.
+    """
+
+    new_anchor_seq: int = Field(
+        ...,
+        ge=1,
+        description="Correct center/trigger segment number of the replacement window.",
+    )

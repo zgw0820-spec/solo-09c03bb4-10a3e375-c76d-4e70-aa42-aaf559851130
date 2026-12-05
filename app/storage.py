@@ -93,6 +93,32 @@ class OrderNotFound(StoreError):
         super().__init__(f"preservation order not found: {order_id}")
 
 
+class AnchorNotRecorded(StoreError):
+    """The correction anchor must point at a segment that has already been
+    ingested (present in the ring or in an existing preservation copy)."""
+
+    def __init__(self, anchor_seq: int, latest_seq: int | None):
+        self.anchor_seq = anchor_seq
+        self.latest_seq = latest_seq
+        super().__init__(
+            f"cannot revise order to anchor_seq={anchor_seq}: that segment has "
+            f"not been recorded yet (latest_seq={latest_seq})"
+        )
+
+
+class AnchorInUse(StoreError):
+    """Another accepted order already uses the candidate anchor as its
+    window center (the unique anchor constraint of the paper order book)."""
+
+    def __init__(self, anchor_seq: int, holder_order_id: str):
+        self.anchor_seq = anchor_seq
+        self.holder_order_id = holder_order_id
+        super().__init__(
+            f"anchor_seq={anchor_seq} is already used as the anchor of order "
+            f"{holder_order_id}; the new anchor must not be used by another order"
+        )
+
+
 class OrderNotReady(StoreError):
     def __init__(self, order_id: str, pending_seqs: list[int]):
         self.order_id = order_id
@@ -135,6 +161,10 @@ class ArchiveStore:
         config.ensure_dirs()
         self._lock = threading.RLock()
         self.db_path = db_path or config.DB_PATH
+        # In-flight downloads register the preserved files they are packaging
+        # (by on-disk path). Garbage collection after an anchor revision skips
+        # every pinned path so a packaging download keeps the old originals.
+        self._download_pins: dict[Path, int] = {}
         self.conn = sqlite3.connect(
             str(self.db_path), check_same_thread=False, isolation_level=None
         )
@@ -203,6 +233,23 @@ class ArchiveStore:
 
                 CREATE INDEX IF NOT EXISTS idx_order_segments_seq
                     ON order_segments(seq);
+
+                -- Audit trail of on-paper anchor corrections. The order id
+                -- never changes; every successful window replacement appends
+                -- one row with the old/new anchors and their windows.
+                CREATE TABLE IF NOT EXISTS order_revisions (
+                    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id           TEXT NOT NULL,
+                    revision_no        INTEGER NOT NULL,
+                    previous_anchor    INTEGER NOT NULL,
+                    new_anchor         INTEGER NOT NULL,
+                    previous_window    TEXT NOT NULL,
+                    new_window         TEXT NOT NULL,
+                    revised_at         TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_order_revisions_order
+                    ON order_revisions(order_id);
                 """
             )
 
@@ -462,6 +509,218 @@ class ArchiveStore:
             self._refresh_order_status_locked(order_id)
             return self._order_detail_locked(order_id, replayed=False)
 
+    # -- anchor revision (correcting a wrong anchor on the paper order) --- #
+    def revise_order(self, order_id: str, new_anchor: int) -> dict[str, Any]:
+        """Replace the anchor (and therefore the +/-half window) of an
+        existing order, keeping the same order id.
+
+        Preconditions, all checked *before* any write so a failure leaves the
+        order and every quota reservation untouched:
+
+        * ``new_anchor`` is large enough to form a window and points at a
+          segment that has already been recorded;
+        * no other order uses ``new_anchor`` as its anchor;
+        * every already-recorded segment of the new window is still
+          retrievable (ring or preservation store);
+        * the distinct-segment union of all orders after swapping the window
+          still fits the quota (future, not-yet-recorded segments count too).
+
+        On success the old order rows are swapped, newly available segments
+        are copied into the preserve store, order status is recomputed, and
+        preservation copies no longer referenced by any order — and not
+        pinned by an in-flight download — are reclaimed.
+        """
+        if new_anchor < config.WINDOW_HALF + 1:
+            raise InvalidAnchor(new_anchor, config.WINDOW_HALF)
+
+        new_window = window_for(new_anchor)
+        with self._lock, self._tx():
+            order = self.conn.execute(
+                "SELECT * FROM orders WHERE id = ?", (order_id,)
+            ).fetchone()
+            if order is None:
+                raise OrderNotFound(order_id)
+            previous_anchor = order["anchor_seq"]
+            if new_anchor == previous_anchor:
+                return self._order_detail_locked(order_id, replayed=False)
+
+            previous_window = [
+                row["seq"]
+                for row in self.conn.execute(
+                    "SELECT seq FROM order_segments WHERE order_id = ? ORDER BY offset_",
+                    (order_id,),
+                ).fetchall()
+            ]
+
+            # 1) The new anchor must already have been recorded.
+            latest_seq = self._meta_get_int("latest_seq")
+            anchor_recorded = self.conn.execute(
+                "SELECT 1 FROM preserved_segments WHERE seq = ? "
+                "UNION ALL SELECT 1 FROM segments WHERE seq = ? LIMIT 1",
+                (new_anchor, new_anchor),
+            ).fetchone()
+            if anchor_recorded is None:
+                raise AnchorNotRecorded(new_anchor, latest_seq)
+
+            # 2) The new anchor must not be the anchor of another order.
+            holder = self.conn.execute(
+                "SELECT id FROM orders WHERE anchor_seq = ? AND id != ?",
+                (new_anchor, order_id),
+            ).fetchone()
+            if holder is not None:
+                raise AnchorInUse(new_anchor, holder["id"])
+
+            # 3) Missing-old check on the replacement window.
+            missing: list[int] = []
+            for seq in new_window:
+                preserved = self.conn.execute(
+                    "SELECT 1 FROM preserved_segments WHERE seq = ?", (seq,)
+                ).fetchone()
+                in_ring = self.conn.execute(
+                    "SELECT 1 FROM segments WHERE seq = ?", (seq,)
+                ).fetchone()
+                if preserved is not None or in_ring is not None:
+                    continue
+                if latest_seq is None or seq <= latest_seq:
+                    missing.append(seq)
+            if missing:
+                raise MissingSegments(missing, new_window, latest_seq)
+
+            # 4) Quota over the union of all orders after swapping this one's
+            #    window. Future segments still occupy slots immediately.
+            other_seqs = {
+                row["seq"]
+                for row in self.conn.execute(
+                    "SELECT DISTINCT seq FROM order_segments WHERE order_id != ?",
+                    (order_id,),
+                ).fetchall()
+            }
+            union_after = other_seqs | set(new_window)
+            would_use = len(union_after)
+            if would_use > config.PRESERVE_QUOTA_SEGMENTS:
+                used_before = self.conn.execute(
+                    "SELECT COUNT(DISTINCT seq) AS n FROM order_segments"
+                ).fetchone()["n"]
+                new_unique = sorted(seq for seq in new_window if seq not in other_seqs
+                                    and seq not in set(previous_window))
+                raise QuotaExceeded(
+                    limit=config.PRESERVE_QUOTA_SEGMENTS,
+                    used=used_before,
+                    window=new_window,
+                    new_unique=new_unique,
+                    would_use=would_use,
+                )
+
+            # 5) Swap the reservations (the order id itself is unchanged).
+            self.conn.execute(
+                "DELETE FROM order_segments WHERE order_id = ?", (order_id,)
+            )
+            for offset, seq in zip(
+                range(-config.WINDOW_HALF, config.WINDOW_HALF + 1), new_window
+            ):
+                self.conn.execute(
+                    "INSERT INTO order_segments(order_id, seq, offset_) VALUES(?, ?, ?)",
+                    (order_id, seq, offset),
+                )
+            self.conn.execute(
+                "UPDATE orders SET anchor_seq = ?, status = 'accepted', "
+                "completed_at = NULL WHERE id = ?",
+                (new_anchor, order_id),
+            )
+
+            # 6) Materialise every already-available segment of the new window.
+            for seq in new_window:
+                already = self.conn.execute(
+                    "SELECT 1 FROM preserved_segments WHERE seq = ?", (seq,)
+                ).fetchone()
+                if already is None:
+                    # Missing ring files raise and roll the whole revision back.
+                    self._copy_ring_to_preserve_locked(seq)
+
+            # 7) Recompute this order's status (re-marks 'complete' if all five
+            #    new segments are already preserved).
+            self._refresh_order_status_locked(order_id)
+
+            # 8) Reclaim preservation copies no longer referenced by ANY order.
+            reclaimed = self._reclaim_orphaned_preserved_locked()
+
+            # 9) Audit trail.
+            revision_no = self.conn.execute(
+                "SELECT COALESCE(MAX(revision_no), 0) + 1 AS n "
+                "FROM order_revisions WHERE order_id = ?",
+                (order_id,),
+            ).fetchone()["n"]
+            self.conn.execute(
+                "INSERT INTO order_revisions(order_id, revision_no, previous_anchor, "
+                "new_anchor, previous_window, new_window, revised_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (
+                    order_id,
+                    revision_no,
+                    previous_anchor,
+                    new_anchor,
+                    json.dumps(previous_window),
+                    json.dumps(new_window),
+                    now_iso(),
+                ),
+            )
+
+            detail = self._order_detail_locked(order_id, replayed=False)
+            detail["revision_applied"] = True
+            detail["previous_anchor_seq"] = previous_anchor
+            detail["previous_window"] = previous_window
+            detail["reclaimed_seqs"] = reclaimed
+            return detail
+
+    def _reclaim_orphaned_preserved_locked(self) -> list[int]:
+        """Delete preservation copies (DB rows + files) that no accepted
+        order references any more. Files currently pinned by a packaging
+        download are skipped and keep their DB row, so an already-started
+        download still serves the old window's originals.
+
+        A file unlink failure raises so the surrounding write transaction
+        rolls back: the order change and every reservation stay untouched.
+        """
+        orphan_rows = self.conn.execute(
+            "SELECT ps.seq AS seq, ps.path AS path FROM preserved_segments ps "
+            "WHERE NOT EXISTS (SELECT 1 FROM order_segments os WHERE os.seq = ps.seq) "
+            "ORDER BY ps.seq"
+        ).fetchall()
+        reclaimed: list[int] = []
+        for row in orphan_rows:
+            path = Path(row["path"])
+            if self._path_is_pinned_locked(path):
+                # In-flight download keeps using this copy; leave it in place.
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                raise StoreError(
+                    f"failed to reclaim orphaned preservation copy seq={row['seq']} "
+                    f"at {path}: {exc}; revision rolled back"
+                ) from exc
+            self.conn.execute(
+                "DELETE FROM preserved_segments WHERE seq = ?", (row["seq"],)
+            )
+            reclaimed.append(row["seq"])
+        return reclaimed
+
+    # -- in-flight download pins ------------------------------------------ #
+    def _pin_download_files_locked(self, paths: list[Path]) -> None:
+        for path in paths:
+            self._download_pins[path] = self._download_pins.get(path, 0) + 1
+
+    def _unpin_download_files_locked(self, paths: list[Path]) -> None:
+        for path in paths:
+            count = self._download_pins.get(path, 0)
+            if count <= 1:
+                self._download_pins.pop(path, None)
+            else:
+                self._download_pins[path] = count - 1
+
+    def _path_is_pinned_locked(self, path: Path) -> bool:
+        return path in self._download_pins
+
     def _refresh_order_status_locked(self, order_id: str) -> None:
         row = self.conn.execute(
             "SELECT status FROM orders WHERE id = ?", (order_id,)
@@ -509,6 +768,22 @@ class ArchiveStore:
             for row in rows
         ]
         pending = [s["seq"] for s in segments if s["state"] == "pending"]
+        revisions = [
+            {
+                "revision_no": r["revision_no"],
+                "previous_anchor_seq": r["previous_anchor"],
+                "new_anchor_seq": r["new_anchor"],
+                "previous_window": json.loads(r["previous_window"]),
+                "new_window": json.loads(r["new_window"]),
+                "revised_at": r["revised_at"],
+            }
+            for r in self.conn.execute(
+                "SELECT revision_no, previous_anchor, new_anchor, previous_window, "
+                "new_window, revised_at FROM order_revisions WHERE order_id = ? "
+                "ORDER BY revision_no",
+                (order_id,),
+            ).fetchall()
+        ]
         return {
             "id": order["id"],
             "anchor_seq": order["anchor_seq"],
@@ -520,6 +795,7 @@ class ArchiveStore:
             "completed_at": order["completed_at"],
             "segments": segments,
             "pending_seqs": pending,
+            "revisions": revisions,
         }
 
     def get_order(self, order_id: str) -> dict[str, Any]:
@@ -537,66 +813,90 @@ class ArchiveStore:
             return [self._order_detail_locked(oid, replayed=False) for oid in ids]
 
     def order_preserved_files(self, order_id: str) -> list[dict[str, Any]]:
-        """Return the actual preserved files backing a ready order."""
-        detail = self.get_order(order_id)
-        if not detail["ready"]:
-            raise OrderNotReady(order_id, detail["pending_seqs"])
-        files: list[dict[str, Any]] = []
-        for seg in detail["segments"]:
-            path = self.preserve_path(seg["seq"])
-            if not path.is_file():  # defensive: DB says preserved but file gone
-                raise OrderNotReady(order_id, [seg["seq"]])
-            files.append(
-                {
-                    "seq": seg["seq"],
-                    "offset": seg["offset"],
-                    "path": path,
-                    "arcname": f"segments/{segment_filename(seg['seq'])}",
-                    "size": seg["size"],
-                    "sha256": seg["sha256"],
-                }
-            )
-        return files
+        """Return the actual preserved files backing a ready order and pin
+        them for the duration of a packaging download.
+
+        The snapshot is taken under the store lock so an anchor revision
+        cannot swap the window between the readiness check and pinning; the
+        caller must pair this with ``release_download_files`` once the ZIP
+        has been produced (or failed).
+        """
+        with self._lock:
+            detail = self._order_detail_locked(order_id, replayed=False)
+            if not detail["ready"]:
+                raise OrderNotReady(order_id, detail["pending_seqs"])
+            files: list[dict[str, Any]] = []
+            for seg in detail["segments"]:
+                path = self.preserve_path(seg["seq"])
+                if not path.is_file():  # defensive: DB says preserved but file gone
+                    raise OrderNotReady(order_id, [seg["seq"]])
+                files.append(
+                    {
+                        "seq": seg["seq"],
+                        "offset": seg["offset"],
+                        "path": path,
+                        "arcname": f"segments/{segment_filename(seg['seq'])}",
+                        "size": seg["size"],
+                        "sha256": seg["sha256"],
+                    }
+                )
+            # Block revision-time garbage collection for these exact copies.
+            self._pin_download_files_locked([f["path"] for f in files])
+            return files
+
+    def release_download_files(self, files: list[dict[str, Any]]) -> None:
+        with self._lock:
+            self._unpin_download_files_locked([f["path"] for f in files])
 
     def build_order_zip(self, order_id: str) -> Path:
         """Build a STORED (uncompressed, byte-faithful) ZIP with the five
-        original segment files plus a MANIFEST.json. Returns the temp path."""
+        original segment files plus a MANIFEST.json. Returns the temp path.
+
+        The five backing copies are pinned for the whole packaging operation:
+        a concurrent anchor revision must not reclaim them, so an
+        already-started download always returns the old window's originals.
+        Downloads initiated afterwards evaluate readiness against the new
+        window.
+        """
         files = self.order_preserved_files(order_id)
-        detail = self.get_order(order_id)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f"order-{order_id}-", suffix=".zip", dir=str(config.TMP_DIR)
-        )
-        os.close(fd)
-        zip_path = Path(tmp_name)
-        manifest = {
-            "order_id": order_id,
-            "anchor_seq": detail["anchor_seq"],
-            "created_at": detail["created_at"],
-            "downloaded_at": now_iso(),
-            "packaging": "zip/STORED; each segment is the exact uploaded byte stream",
-            "segments": [
-                {
-                    "seq": f["seq"],
-                    "offset": f["offset"],
-                    "file": f["arcname"],
-                    "size": f["size"],
-                    "sha256": f["sha256"],
-                }
-                for f in files
-            ],
-        }
         try:
-            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
-                for item in files:
-                    zf.write(item["path"], arcname=item["arcname"])
-                zf.writestr(
-                    "MANIFEST.json",
-                    json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
-                )
-        except OSError:
-            zip_path.unlink(missing_ok=True)
-            raise
-        return zip_path
+            detail = self.get_order(order_id)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f"order-{order_id}-", suffix=".zip", dir=str(config.TMP_DIR)
+            )
+            os.close(fd)
+            zip_path = Path(tmp_name)
+            manifest = {
+                "order_id": order_id,
+                "anchor_seq": detail["anchor_seq"],
+                "created_at": detail["created_at"],
+                "downloaded_at": now_iso(),
+                "packaging": "zip/STORED; each segment is the exact uploaded byte stream",
+                "segments": [
+                    {
+                        "seq": f["seq"],
+                        "offset": f["offset"],
+                        "file": f["arcname"],
+                        "size": f["size"],
+                        "sha256": f["sha256"],
+                    }
+                    for f in files
+                ],
+            }
+            try:
+                with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                    for item in files:
+                        zf.write(item["path"], arcname=item["arcname"])
+                    zf.writestr(
+                        "MANIFEST.json",
+                        json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"),
+                    )
+            except OSError:
+                zip_path.unlink(missing_ok=True)
+                raise
+            return zip_path
+        finally:
+            self.release_download_files(files)
 
     # -- queries ----------------------------------------------------------- #
     def latest_seq(self) -> int | None:

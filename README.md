@@ -23,7 +23,9 @@
 | 轮转后仍能取回原字节 | 保全副本独立于 ring；`GET /api/segments/{seq}/raw` 与订单 ZIP 均从 `preserve/` 取字节，SHA-256 校验 |
 | 五段都保全后才开放下载 | `GET /api/orders/{id}/download` 在任一维段为 `pending` 时返回 409 `order_not_ready`；齐备后返回 ZIP（5 个原片 + `MANIFEST.json`） |
 | 查询当前占用名额与保全额外写入字节 | `GET /api/stats` → `preservation.used_segments` / `quota_segments` / `preserved_bytes_written`（保全库实际字节数） |
-| Docker Compose 启动 + 可操作样例 | `Dockerfile`、`docker-compose.yml`、`scripts/api_examples.sh`、`scripts/smoke_test.py` |
+| 选错片号在原单上更正（换窗口） | `POST /api/orders/{id}/revise {"new_anchor_seq": k}`：原单号不变，窗口换成 `[k-2,k+2]`；新锚点须**已录**且**未被别单用作锚点**，按各单窗口的去重并集重新核名额（待录片也计入）；失败整单回滚，旧副本仅在无任何保全单引用且无下载在用时回收 |
+| 改单后的下载语义 | 已开始打包的下载占用旧副本（打包期间不回收），仍返回旧窗口原片；之后发起的下载按新窗口判断齐片，未齐返回 409，齐备后返回新窗口 ZIP |
+| Docker Compose 启动 + 可操作样例 | `Dockerfile`、`docker-compose.yml`、`scripts/api_examples.sh`、`scripts/revision_demo.sh`、`scripts/smoke_test.py` |
 
 ## 存储布局
 
@@ -34,7 +36,7 @@
 ├── preserve/             # 保全库：每个被任一受理单覆盖的片号一份不可变副本
 │   └── seg-000000000010.bin ...
 ├── tmp/                  # 上传分片、ZIP 导出临时文件（响应后删除）
-└── state.db              # SQLite：segments / preserved_segments / orders / order_segments / meta
+└── state.db              # SQLite：segments / preserved_segments / orders / order_segments / order_revisions / meta
 ```
 
 `ring/` 与 `preserve/` 完全独立：轮转只删 `ring/`，保全副本永久保留（直到卷被删除或
@@ -156,15 +158,74 @@ curl -sS $BASE/api/stats | jq '.preservation'
 `POST /api/orders` 的请求体也可省略 `anchor_seq`，此时服务器用当前最新已录片号。
 `anchor_seq < 3`（无法覆盖前两段）返回 400 `invalid_anchor`。
 
+### 改单（在原单上更正选错的片号）
+
+值班员把锚点片号填错时，不另开新单，而是对**原单号**调用换窗口接口：
+
+```bash
+# 把订单 ORD-xxxx 的锚点改成正确片号 17，窗口随之换成 [15..19]
+curl -sS -X POST $BASE/api/orders/ORD-xxxx/revise \
+  -H 'Content-Type: application/json' -d '{"new_anchor_seq": 17}' | jq .
+```
+
+规则与保证：
+
+- **原单号不变**：成功后 `GET /api/orders/ORD-xxxx` 返回新窗口，响应与订单详情里的
+  `revisions` 数组保留每次更正的旧/新锚点与窗口（审计轨迹）。
+- **新锚点必须已录**（在 ring 或保全库中），否则 409 `anchor_not_recorded`；
+  且**不能已被别的保全单用作锚点**（纸质单号唯一锚点约束），否则 409
+  `anchor_in_use`（响应给出占用方 `holder_order_id`）。
+- **名额按各单涉及的不同片号重新合计**：换窗后所有受理单窗口的去重并集仍不得超过
+  `PRESERVE_QUOTA_SEGMENTS`，**待录片同样立即占名额**；超出返回 409 `quota_exceeded`。
+- **缺已录原片**（新窗口里应已录制的片在 ring 与保全库都找不到）返回 409
+  `missing_segments`。
+- **失败完全回滚**：以上任一校验失败，或换窗过程中保全副本写入失败，原单窗口、名额
+  占用、保全文件都保持改单前状态（事务回滚，不留半截数据）。
+- **旧副本回收**：换窗后不再被任何保全单引用的保全片，其副本与登记会被删除；但正在
+  打包的下载会“占用”（pin）它所用的五个副本，占用期间不回收，因此**已经开始打包的
+  下载仍返回旧窗口原片**；占用释放后由后续改单回收。
+- **之后发起的下载按新窗口判断齐片**：新窗口有待录片时下载返回 409
+  `order_not_ready`，后续录入的片段经上传钩子按新窗口扇出补齐，齐备后才开放新窗口 ZIP。
+
+```json
+// 成功响应（节选）：原单号 + 新窗口 + 旧窗口 + 被回收片号
+{ "id": "ORD-xxxx", "anchor_seq": 17, "window": [15,16,17,18,19],
+  "previous_anchor_seq": 12, "previous_window": [10,11,12,13,14],
+  "reclaimed_seqs": [10,11], "revision_applied": true,
+  "revisions": [ {"revision_no": 1, "previous_anchor_seq": 12, "new_anchor_seq": 17, ...} ] }
+
+// 409 anchor_not_recorded：新锚点尚未录制
+{ "detail": { "code": "anchor_not_recorded", "anchor_seq": 30, "latest_seq": 18 } }
+
+// 409 anchor_in_use：新锚点已被别单占用为锚点
+{ "detail": { "code": "anchor_in_use", "anchor_seq": 15, "holder_order_id": "ORD-yyyy" } }
+```
+
+一键演示（满额时成功改单 + 改不成仍能下载原单 + 回收/扇出核对）：
+
+```bash
+bash scripts/revision_demo.sh
+```
+
 ## 测试
 
 ```bash
 # 自包含端到端测试：自动用临时 DATA_DIR 拉起 uvicorn（N=6, 配额=8），
-# 跑 129 项断言（含全部拒绝分支、重叠/共享、轮转后字节校验、重启无关）
+# 跑 171 项断言（含全部拒绝分支、重叠/共享、轮转后字节校验、重启无关、改单换窗）
 python3 scripts/smoke_test.py
+
+# 改单领域逻辑专项（进程内，精确构造状态）：满额改单、副本回收、下载占用
+# 阻止回收、待录扇出、各类失败整单回滚（含模拟写入失败），共 50 项断言
+python3 scripts/revision_store_test.py
+
+# 改单后的下载门禁 HTTP 验证：改单后未齐 -> 409，补齐 -> 新窗口 ZIP 字节校验
+python3 scripts/revision_http_gate_test.py            # 默认对接 http://127.0.0.1:8001
 
 # 对已运行的 Compose/本地服务跑同一套场景（配置需为 N=6、配额=8，与 compose 一致）
 python3 scripts/smoke_test.py --base-url http://127.0.0.1:8000
+
+# 改单 API 可操作演示（满额成功改单 + 失败仍可下载原单），对接 Compose 演示服务
+bash scripts/revision_demo.sh
 
 # 生成等长测试片段
 python3 scripts/make_clips.py --out /tmp/clips --count 21 --size 65536
@@ -193,6 +254,9 @@ app/
 scripts/
   make_clips.py  # 确定性等长测试片段生成器
   smoke_test.py  # 端到端断言套件（可自启服务器或对接外部服务）
+  revision_store_test.py     # 改单领域逻辑进程内专项（回滚/回收/下载占用/扇出）
+  revision_http_gate_test.py # 改单后下载门禁的 HTTP 验证
+  revision_demo.sh           # 改单 API 可操作 curl 演示（成功改单 + 失败仍可下载）
   api_examples.sh# 可操作 curl 全流程走查
   run_local.sh   # 无 Docker 时的本地启动脚本
 Dockerfile

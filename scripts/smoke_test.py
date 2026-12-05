@@ -465,6 +465,146 @@ def run_scenario(http: Http, rep: Report, keep: int, quota: int,
     status, _ = http.request("GET", "/api/orders/ORD-DOES-NOT-EXIST/download")
     rep.check("unknown order download -> 404", status == 404)
 
+    # 15b. Anchor revision ("correcting the wrong segment number on the paper
+    #      order"). State here: O1 anchor=12, O2 anchor=15, O4 anchor=14;
+    #      quota 8/8 (union [10..17]); ring [15..21]; preserve 10..17.
+    hr_revision = "anchor revision"
+
+    # (A) new anchor already used by another order -> 409, nothing changes
+    status, body = http.json("POST", f"/api/orders/{o1_id}/revise", {"new_anchor_seq": 15})
+    detail = body.get("detail", {}) if isinstance(body, dict) else {}
+    rep.check(f"{hr_revision}: anchor already used by O2 -> 409 anchor_in_use",
+              status == 409 and detail.get("code") == "anchor_in_use"
+              and detail.get("holder_order_id") == o2_id,
+              f"status={status} {str(body)[:240]}")
+    status, fetched = http.json("GET", f"/api/orders/{o1_id}")
+    rep.check(f"{hr_revision}: O1 unchanged after anchor_in_use",
+              fetched.get("anchor_seq") == 12 and fetched.get("window") == [10, 11, 12, 13, 14],
+              str(fetched.get("window")))
+
+    # (B) new anchor not recorded yet -> 409, nothing changes
+    status, body = http.json("POST", f"/api/orders/{o1_id}/revise", {"new_anchor_seq": 30})
+    detail = body.get("detail", {}) if isinstance(body, dict) else {}
+    rep.check(f"{hr_revision}: unrecorded anchor -> 409 anchor_not_recorded",
+              status == 409 and detail.get("code") == "anchor_not_recorded"
+              and detail.get("latest_seq") == 21, f"status={status} {str(body)[:240]}")
+    status, fetched = http.json("GET", f"/api/orders/{o1_id}")
+    rep.check(f"{hr_revision}: O1 unchanged after anchor_not_recorded",
+              fetched.get("anchor_seq") == 12 and fetched.get("pending_seqs") == [])
+
+    # (C) full-quota successful revision: O1 anchor 12 -> 17 (window 15..19).
+    #     Union after swap = {12..19}, exactly 8 -> fits; seq 10/11 lose the
+    #     only order referencing them and are reclaimed (no download is using
+    #     them); seq 18/19 are copied into the preserve store from the ring.
+    status, rev = http.json("POST", f"/api/orders/{o1_id}/revise", {"new_anchor_seq": 17})
+    rep.check(f"{hr_revision}: revise O1 anchor 12->17 at quota cap -> 200",
+              status == 200 and rev.get("revision_applied") is True,
+              f"status={status} {str(rev)[:240]}")
+    rep.check(f"{hr_revision}: order id stable, new window [15..19]",
+              rev.get("id") == o1_id and rev.get("anchor_seq") == 17
+              and rev.get("window") == [15, 16, 17, 18, 19]
+              and rev.get("previous_anchor_seq") == 12
+              and rev.get("previous_window") == [10, 11, 12, 13, 14], str(rev)[:300])
+    rep.check(f"{hr_revision}: reclaimed seqs [10, 11]",
+              rev.get("reclaimed_seqs") == [10, 11], str(rev.get("reclaimed_seqs")))
+    states_r = {s["seq"]: s for s in rev.get("segments", [])}
+    rep.check(f"{hr_revision}: new window all preserved, order complete",
+              rev.get("ready") is True and rev.get("status") == "complete"
+              and all(states_r[s]["state"] == "preserved" for s in range(15, 20)),
+              str({k: v["state"] for k, v in states_r.items()}))
+    status, fetched = http.json("GET", f"/api/orders/{o1_id}")
+    rep.check(f"{hr_revision}: GET by original id shows new window + audit row",
+              fetched.get("anchor_seq") == 17 and fetched.get("window") == [15, 16, 17, 18, 19]
+              and len(fetched.get("revisions", [])) == 1
+              and fetched["revisions"][0]["previous_anchor_seq"] == 12
+              and fetched["revisions"][0]["new_anchor_seq"] == 17
+              and fetched["revisions"][0]["previous_window"] == [10, 11, 12, 13, 14]
+              and fetched["revisions"][0]["new_window"] == [15, 16, 17, 18, 19],
+              str(fetched.get("revisions")))
+    status, stats = http.json("GET", "/api/stats")
+    p = stats["preservation"]
+    rep.check(f"{hr_revision}: quota stays 8/8 after swap",
+              p["used_segments"] == 8 and p["remaining_segments"] == 0
+              and p["reserved_unique_seqs"] == list(range(12, 20)), str(p))
+    rep.check(f"{hr_revision}: preserved count/bytes unchanged (reclaim 2, copy 2)",
+              p["preserved_segment_count"] == 8
+              and p["preserved_bytes_written"] == 8 * size, str(p))
+
+    # (D) failed revision at full quota restores nothing: O1 17 -> 21 would
+    #     need union of [12..17] (O2+O4) and [19..23] = 11 > 8 -> 409, and the
+    #     original order stays intact and downloadable.
+    status, body = http.json("POST", f"/api/orders/{o1_id}/revise", {"new_anchor_seq": 21})
+    detail = body.get("detail", {}) if isinstance(body, dict) else {}
+    rep.check(f"{hr_revision}: revise beyond quota -> 409 quota_exceeded",
+              status == 409 and detail.get("code") == "quota_exceeded"
+              and detail.get("window") == [19, 20, 21, 22, 23]
+              and detail.get("would_use_segments") == 11,
+              f"status={status} {str(detail)[:240]}")
+    status, fetched = http.json("GET", f"/api/orders/{o1_id}")
+    rep.check(f"{hr_revision}: O1 still at anchor 17 after quota failure",
+              fetched.get("anchor_seq") == 17 and fetched.get("window") == [15, 16, 17, 18, 19]
+              and len(fetched.get("revisions", [])) == 1, str(fetched.get("window")))
+    status, zip_after_fail = http.request("GET", f"/api/orders/{o1_id}/download")
+    rep.check(f"{hr_revision}: original (new-window) order still downloads",
+              status == 200, f"status={status}")
+    if status == 200:
+        verify_zip_bytes(zip_after_fail, clips, [15, 16, 17, 18, 19], rep,
+                         "O1-after-failed-revision-zip")
+
+    # (E) anchor pointing at a segment reclaimed in (C) and rotated out of
+    #     the ring -> 409 anchor_not_recorded (pre-write validation order:
+    #     the new anchor itself must be recorded before its window is
+    #     checked). The "window contains other missing old clips" branch is
+    #     exercised deterministically in scripts/revision_store_test.py.
+    status, body = http.json("POST", f"/api/orders/{o2_id}/revise", {"new_anchor_seq": 10})
+    detail = body.get("detail", {}) if isinstance(body, dict) else {}
+    rep.check(f"{hr_revision}: anchor rotated out and reclaimed -> 409 anchor_not_recorded",
+              status == 409 and detail.get("code") == "anchor_not_recorded"
+              and detail.get("anchor_seq") == 10 and detail.get("latest_seq") == 21,
+              f"status={status} {str(detail)[:240]}")
+    status, fetched = http.json("GET", f"/api/orders/{o2_id}")
+    rep.check(f"{hr_revision}: O2 unchanged (anchor 15) after rejection",
+              fetched.get("anchor_seq") == 15 and fetched.get("window") == [13, 14, 15, 16, 17],
+              str(fetched.get("window")))
+    status, stats = http.json("GET", "/api/stats")
+    rep.check(f"{hr_revision}: stats unchanged by the failed revisions",
+              stats["preservation"]["used_segments"] == 8
+              and stats["preservation"]["preserved_segment_count"] == 8
+              and stats["preservation"]["orders_total"] == 3,
+              str(stats["preservation"]))
+
+    # (F) invalid small anchor -> 400; validation-level bad value -> 422
+    status, body = http.json("POST", f"/api/orders/{o1_id}/revise", {"new_anchor_seq": 1})
+    rep.check(f"{hr_revision}: new_anchor=1 -> 400 invalid_anchor",
+              status == 400 and body.get("detail", {}).get("code") == "invalid_anchor",
+              f"status={status}")
+    status, _ = http.json("POST", f"/api/orders/{o1_id}/revise", {"new_anchor_seq": 0})
+    rep.check(f"{hr_revision}: new_anchor=0 rejected (400/422)",
+              status in (400, 422), f"status={status}")
+    status, body = http.json("POST", "/api/orders/ORD-DOES-NOT-EXIST/revise",
+                             {"new_anchor_seq": 17})
+    rep.check(f"{hr_revision}: revise unknown order -> 404",
+              status == 404 and body.get("detail", {}).get("code") == "order_not_found",
+              f"status={status}")
+
+    # (G) same-anchor request changes nothing (the pending-segment/fan-out
+    #     behavior of a revised window needs spare quota and is covered
+    #     end-to-end in scripts/revision_store_test.py against a fresh store).
+    status, noop = http.json("POST", f"/api/orders/{o1_id}/revise", {"new_anchor_seq": 17})
+    rep.check(f"{hr_revision}: same-anchor revise is a no-op (window unchanged)",
+              status == 200 and noop.get("anchor_seq") == 17
+              and noop.get("window") == [15, 16, 17, 18, 19], str(noop)[:200])
+
+    # (H) moving O1 back to anchor 12 is now impossible: its window [10..14]
+    #     needs 10/11, which were reclaimed in (C) and have rotated out of the
+    #     ring. The 409 proves failed revisions leave the current order alone.
+    status, body = http.json("POST", f"/api/orders/{o1_id}/revise", {"new_anchor_seq": 12})
+    detail = body.get("detail", {}) if isinstance(body, dict) else {}
+    rep.check(f"{hr_revision}: cannot move back once old originals are gone -> 409",
+              status == 409 and detail.get("code") == "missing_segments"
+              and detail.get("missing_seqs") == [10, 11],
+              f"status={status} {str(detail)[:200]}")
+
     # 16. Final stats + on-disk layout (spawn mode only) --------------------
     status, stats = http.json("GET", "/api/stats")
     p = stats["preservation"]
@@ -479,19 +619,23 @@ def run_scenario(http: Http, rep: Report, keep: int, quota: int,
         leftovers = list((data_dir / "tmp").glob("*")) + list(
             (data_dir / "preserve").glob(".copy-*.tmp")
         )
+        expected_preserve = list(range(12, 20))  # [12..19]: 10/11 reclaimed in (C)
         rep.check("disk: ring has exactly 6 segment files", len(ring_files) == keep,
                   f"{[p.name for p in ring_files]}")
-        rep.check("disk: preserve has exactly 8 unique segment files (10..17)",
+        rep.check("disk: preserve has exactly 8 unique segment files (12..19 after revision)",
                   len(pres_files) == 8
-                  and [p.name for p in pres_files] == [f"seg-{s:012d}.bin" for s in range(10, 18)],
+                  and [p.name for p in pres_files] == [f"seg-{s:012d}.bin" for s in expected_preserve],
                   f"{[p.name for p in pres_files]}")
         rep.check("disk: no temp/partial files left behind", leftovers == [], str(leftovers))
         # Byte-level cross-check of every preserved file on disk.
         disk_ok = all(
             (data_dir / "preserve" / f"seg-{s:012d}.bin").read_bytes() == clips[s]
-            for s in range(10, 18)
+            for s in expected_preserve
         )
         rep.check("disk: all preserved files byte-identical to uploads", disk_ok)
+        rep.check("disk: reclaimed seqs 10/11 files are gone",
+                  not (data_dir / "preserve" / "seg-000000000010.bin").exists()
+                  and not (data_dir / "preserve" / "seg-000000000011.bin").exists())
 
 
 # --------------------------------------------------------------------------- #

@@ -68,12 +68,13 @@ DATA_DIR/
 | `PUT /api/segments/{seq}` | 原始字节上传 | 201/400 |
 | `POST /api/segments` | multipart 上传（`seq`+`file`） | 201/400 |
 | `POST /api/orders` | 申请保全 `{anchor_seq?}`；同号重提原单 | 201/200/400/409 |
+| `POST /api/orders/{id}/revise` | 在原单上更正锚点、换窗口 `{new_anchor_seq}`；失败整单回滚 | 200/400/404/409 |
 | `GET /api/orders` | 全部订单及每片状态 | 200 |
 | `GET /api/orders/{id}` | 订单详情（窗口、5 片 state/size/sha、ready） | 200/404 |
 | `GET /api/orders/{id}/download` | 五段齐备后的 ZIP | 200/409/404 |
 | `GET /docs` | FastAPI 交互式文档 | — |
 
-业务错误统一为 `{"detail": {"code": ..., ...}}`，错误码：`missing_segments`、`quota_exceeded`、`order_not_ready`、`order_not_found`、`segment_not_found`、`invalid_anchor`、`empty_segment`、`upload_rejected`、`no_recorded_segment`。
+业务错误统一为 `{"detail": {"code": ..., ...}}`，错误码：`missing_segments`、`quota_exceeded`、`order_not_ready`、`order_not_found`、`segment_not_found`、`invalid_anchor`、`anchor_not_recorded`、`anchor_in_use`、`empty_segment`、`upload_rejected`、`no_recorded_segment`。
 
 ---
 
@@ -216,6 +217,90 @@ docker compose down            # 保留 ./data；加 -v 清除卷
 
 ---
 
+## 2A. 改单（按单号 + 正确片号换窗口）功能实现与实测
+
+### 2A.1 需求到实现的对照
+
+值班员在原纸质保全单上把选错的锚点片号更正为正确片号。新增接口
+`POST /api/orders/{order_id}/revise`，请求体 `{"new_anchor_seq": k}`，
+**订单号始终不变**，只把窗口替换为 `[k-2, k+2]`。
+
+| 需求 | 实现（`app/storage.py::revise_order`） |
+| --- | --- |
+| 新增按单号和正确片号换窗口的 API | `POST /api/orders/{id}/revise`；同锚点重复请求为幂等 no-op |
+| 新片号须已录 | 校验 `new_anchor_seq` 存在于 `segments`(ring) 或 `preserved_segments`，否则 409 `anchor_not_recorded`（带 `latest_seq`） |
+| 没有被别单用作锚点 | 查 `orders.anchor_seq`（仍保留唯一约束），被他单占用返回 409 `anchor_in_use`，响应含占用方 `holder_order_id` |
+| 换窗后按各单涉及的不同片号合计名额，待录片也计入 | 以「其余订单窗口片号 ∪ 新窗口」重算去重并集；新窗口的未来片号在建单式预留时立即写入 `order_segments` 并计入 |
+| 缺已录原片、名额不够或写入失败，原单和占用照旧 | 全部校验在任何写之前完成；写阶段（含保全副本复制/旧副本删除）抛错即 `ROLLBACK`，事务保证窗口、名额、文件不变 |
+| 改后用原单号查新窗口 | 订单 id 不变；`GET /api/orders/{id}` 返回新窗口，`revisions` 数组给出每次更正的旧/新锚点与窗口（新表 `order_revisions` 审计） |
+| 接下来录入的片段按新窗口补齐 | 上传钩子本就按 `order_segments` 扇出；换窗即改预留关系，新片到达自动复制给新窗口并刷新完成状态 |
+| 旧副本只在没有保全单引用、也没有下载在用时回收 | `_reclaim_orphaned_preserved_locked` 删除无任何 `order_segments` 引用的保全片；下载打包期间的 in-memory pin 表跳过这些文件 |
+| 已开始打包的下载仍返回旧窗口原片 | `order_preserved_files` 在锁内快照并 pin 五个副本，`build_order_zip` 全程持有、`finally` 释放；并发改单的 GC 跳过被 pin 文件 |
+| 之后发起的下载按新窗口判断齐片 | pin 随请求结束释放；新下载重新读新窗口，待录时 409 `order_not_ready`，齐备后返回新窗口 ZIP |
+
+### 2A.2 关键设计点
+
+1. **单事务 + 进程锁**：`revise_order` 在 `RLock` 与 `BEGIN IMMEDIATE` 内完成「校验 → 删旧
+   `order_segments` → 写新预留 → 改 `orders.anchor_seq`/状态 → 复制新片 → 回收孤儿副本 →
+   写审计行」。任一步抛错整体回滚，对外表现为整单无变化。
+2. **名额重算口径**：不是「旧并集 ± 增量」，而是直接用换窗后的全量并集
+   `{其他订单的片} ∪ {新窗口}` 与配额比较，天然正确处理重叠扩大/缩小与待录片。
+3. **下载占用（pin）**：`ArchiveStore._download_pins` 为按路径引用计数的内存表。
+   `build_order_zip` 先在锁内取齐五片并 pin，再在锁外打包，最后 `finally` unpin；改单 GC
+   遇到被 pin 路径只跳过（保留文件与 DB 行），下载结束后由下一次改单回收。该机制与现有
+   单进程 + 线程池模型一致，不引入额外依赖。
+4. **审计与可追溯**：新表 `order_revisions`（自增 revision_no、前后锚点、前后窗口 JSON、
+   时间戳），订单详情内嵌 `revisions`；同锚点 no-op 不写审计行。
+5. **旧库兼容**：新表用 `CREATE TABLE IF NOT EXISTS` 建表，旧版本 `state.db` 启动即自动
+   迁移，已用删表后的旧库实测确认（见 2A.4）。
+
+### 2A.3 新增/改动文件
+
+- `app/storage.py`：新增异常 `AnchorNotRecorded`、`AnchorInUse`；`order_revisions` 表与
+  迁移；`revise_order`、`_reclaim_orphaned_preserved_locked`、下载 pin 三个内部方法；
+  `order_preserved_files`/`build_order_zip` 接入 pin；订单详情附 `revisions`。
+- `app/schemas.py`：`OrderReviseRequest { new_anchor_seq: int (>=1) }`。
+- `app/main.py`：`POST /api/orders/{order_id}/revise` 路由与 400/404/409 错误码映射。
+- `scripts/revision_store_test.py`（新，50 项断言）、`scripts/revision_http_gate_test.py`
+  （新，HTTP 门禁）、`scripts/revision_demo.sh`（新，curl 演示）；`scripts/smoke_test.py`
+  扩展改单场景（129 → 171 项）。
+- `README.md`、本报告同步更新。
+
+### 2A.4 实测结果（本环境，Python 3.11.2 + .venv，FastAPI 0.165.2）
+
+1. **进程内领域专项** `revision_store_test.py`：**50/50 通过**。覆盖
+   - 满额下成功改单：单号不变、审计行正确、并集名额（含待录片）正确、孤儿副本
+     9/10 被物理删除、改单后上传 15/16 按**新窗口**扇出并使订单 complete、新窗口 ZIP
+     五片与上传逐字节一致；
+   - 下载 pin：打包中改单，被 pin 的旧副本 seq10 不回收且字节仍可读；释放后下一次改单
+     回收 10/11；改单后新下载在新窗口未齐时抛 `OrderNotReady [16]`；
+   - 全部分支整单回滚：`anchor_not_recorded`、`invalid_anchor`、未知单、`anchor_in_use`、
+     `quota_exceeded`（并集 9>8）、`missing_segments`（窗口缺口 [5]）、**模拟磁盘写失败**
+     ——每次失败后用快照断言订单窗口、`order_segments`、名额统计、保全文件、审计表完全
+     不变；写故障恢复后同一改单成功且只产生 1 条审计行、无 `.copy-*.tmp` 残留。
+2. **HTTP 端到端冒烟** `smoke_test.py`：**171/171 通过**（原 129 项全保留 + 新增 42 项）。
+   新增覆盖：满额 8/8 下 O1 锚点 12→17 成功（并集恒为 8、回收 10/11、新复制 18/19）、
+   `anchor_in_use`/`anchor_not_recorded`/超配额（would_use=11）/旧片缺失各 409 且零副作用、
+   失败后原单 ZIP 仍 200 且字节正确、磁盘上 10/11 文件确实消失而 12..19 字节不变。
+3. **HTTP 下载门禁** `revision_http_gate_test.py`：**14/14 通过**。改单后新窗口有待录片时
+   下载 409 `order_not_ready [19]`；录入 19 扇出后下载 200，ZIP 为新窗口 [15..19] 且
+   逐字节一致；被回收片 `available_bytes=false`。
+4. **curl 可操作演示** `revision_demo.sh`（对接与 Compose 同配置 N=6/配额=8 的本地服务，
+   全新数据目录）：**26/26 断言通过，退出码 0**。关键证据：满额改单返回同一原单号、
+   `reclaimed_seqs=[10,11]`、待录 19 占名额（used 恒 8/8）、补录 19 后 complete、超配额改单
+   409 且原单 ZIP（329722 字节，五片 [15..19]）逐字节校验通过。
+5. **旧库迁移**：把现有 `state.db` 删除 `order_revisions` 表后用新代码打开，表自动重建、
+   既有订单/统计可读，输出 `MIGRATION OK`。
+6. **回归**：原 `api_examples.sh` 全流程走查对全新服务实跑，退出码 0、无 error/traceback；
+   `py_compile`、`bash -n`、`yaml.safe_load(docker-compose.yml)` 全部通过。
+
+> 演示脚本开发过程中两次因人工推演 ring 轮转边界（N=6 时 anchor−2 是否已离场）导致剧本
+> 建单被服务正确拒绝（409 missing/anchor_not_recorded）——这恰好反向验证了服务端校验；
+> 调整为「ring 年轻时早建单、保全副本先落盘、再推进 ring」的时序后全绿。应用代码未因这
+> 两次剧本问题产生缺陷。
+
+---
+
 ## 3. 未完成项与限制（如实说明）
 
 1. **Docker Compose 未在本沙箱实际启动**：环境无 Docker CLI/守护进程/socket 且非 root，
@@ -230,9 +315,9 @@ docker compose down            # 保留 ./data；加 -v 清除卷
 4. **不强制片段等长**：服务把片段体当不透明字节存储，等长是采集端契约；测试用等长合成
    片段验证了按片计数的字节核算。若需要服务端门禁，可加 `EXPECTED_SEGMENT_BYTES`
    （长度不符返回 400 `segment_length_mismatch`），目前未实现。
-5. **保全单无生命周期管理**：受理单永久保留、没有删除/过期/取消接口，名额只增不减；
-   重叠共用可显著降低增量，但长期运行仍需配额规划或增加管理员删除订单并按并集重算名额
-   的能力（当前配额模型支持重算，缺管理接口）。
+5. **保全单暂无删除/过期/取消接口**：已有**改单（换窗口）**能力并会随之回收无引用副本，
+   但受理单本身仍永久保留、没有删除接口；长期运行仍需配额规划或增加管理员删除订单并按
+   并集重算名额的能力（当前配额模型支持重算，缺删除管理接口）。
 6. **下载物为原始片段 ZIP**：未做视频拼接/转码（如合并 MP4、生成 HLS/预览）；ZIP 内附
    `MANIFEST.json` 与 SHA-256 供核验。
 7. **上传为单段整流式临时文件 + 原子 rename**：未实现分片上传/断点续传；极大片段受
@@ -247,10 +332,15 @@ docker compose down            # 保留 ./data；加 -v 清除卷
 
 ## 4. 结论
 
-需求中的每条业务规则均已实现并通过自动化/手工实测：连续编号片段接收与 N 段循环轮转、
+原始需求中的每条业务规则均已实现并通过自动化/手工实测：连续编号片段接收与 N 段循环轮转、
 按最新片号 ±2 保全、同号幂等返回原单、去重片数配额与重叠共用、待录占名额、缺旧片/名额
 不足整单退回且不影响录制与既有单、轮转后保全副本字节可取回（SHA-256 逐字节验证）、
 五段齐备才开放 ZIP 下载、名额与保全写入字节查询、Docker Compose 与可操作样例齐备。
-核心验证结果：自包含冒烟 **129/129**、外部模式 **125/125**、curl 走查脚本零错误且
-字节校验通过、进程重启后元数据与字节完全保留。唯一未在本环境完成的是真实 Docker 构建/
-启动（环境缺容器运行时），已在第 2.1/3.1 节说明并给出复跑命令。
+
+本次新增的**改单换窗口**能力同样逐条落地并实测：新锚点须已录且未被别单占用、按各单去重
+片号重算名额（待录片计入）、缺片/超配额/写入失败整单回滚不留痕、原单号查新窗口、后续
+录入按新窗口补齐、无引用且无下载在用的旧副本才回收、在途下载仍取旧窗口原片而新下载按
+新窗口判齐。核心验证结果：HTTP 冒烟 **171/171**、改单进程内专项 **50/50**、下载门禁
+**14/14**、改单 curl 演示 **26/26**、原 curl 走查零错误回归通过、旧库自动迁移验证通过。
+唯一未在本环境完成的是真实 Docker 构建/启动（环境缺容器运行时），已在第 3.1 节说明并
+给出在有 Docker 环境的复跑命令（配置与本地实测完全一致）。

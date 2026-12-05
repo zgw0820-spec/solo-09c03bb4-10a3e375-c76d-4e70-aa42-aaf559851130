@@ -14,6 +14,7 @@ Preservation orders
     POST /api/orders                Create order for anchor +/- 2 (idempotent)
     GET  /api/orders                List all orders
     GET  /api/orders/{id}           Order + per-segment preservation state
+    POST /api/orders/{id}/revise    Correct a wrong anchor: replace the window
     GET  /api/orders/{id}/download  ZIP of the five original clips (when ready)
 
 Operations
@@ -34,8 +35,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 
 from . import config
-from .schemas import OrderCreateRequest
+from .schemas import OrderCreateRequest, OrderReviseRequest
 from .storage import (
+    AnchorInUse,
+    AnchorNotRecorded,
     InvalidAnchor,
     MissingSegments,
     OrderNotReady,
@@ -126,6 +129,7 @@ def root() -> dict:
             "POST /api/orders",
             "GET /api/orders",
             "GET /api/orders/{id}",
+            "POST /api/orders/{id}/revise",
             "GET /api/orders/{id}/download",
             "GET /api/stats",
             "GET /api/health",
@@ -347,6 +351,84 @@ def get_order(order_id: str) -> dict:
             status_code=404,
             detail=_error_detail("order_not_found", str(exc), order_id=order_id),
         ) from exc
+
+
+@app.post("/api/orders/{order_id}/revise", tags=["orders"])
+def revise_order(order_id: str, payload: OrderReviseRequest) -> JSONResponse:
+    """Correct a wrong anchor on the paper order by replacing its window.
+
+    The order id never changes; afterwards ``GET /api/orders/{id}`` returns
+    the new window and subsequent uploads fill pending segments of that new
+    window. The new anchor must already be recorded and must not be used as
+    another order's anchor. Missing recorded originals, insufficient quota or
+    a write failure return 409/404/400 and change nothing: the original order,
+    its reservations and every preserved copy stay as they were.
+    """
+    new_anchor = payload.new_anchor_seq
+    try:
+        order = store.revise_order(order_id, new_anchor)
+    except OrderNotFound as exc:
+        raise HTTPException(
+            status_code=404,
+            detail=_error_detail("order_not_found", str(exc), order_id=order_id),
+        ) from exc
+    except InvalidAnchor as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=_error_detail(
+                "invalid_anchor",
+                str(exc),
+                anchor_seq=new_anchor,
+                min_anchor=config.WINDOW_HALF + 1,
+            ),
+        ) from exc
+    except AnchorNotRecorded as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=_error_detail(
+                "anchor_not_recorded",
+                str(exc),
+                anchor_seq=exc.anchor_seq,
+                latest_seq=exc.latest_seq,
+            ),
+        ) from exc
+    except AnchorInUse as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=_error_detail(
+                "anchor_in_use",
+                str(exc),
+                anchor_seq=exc.anchor_seq,
+                holder_order_id=exc.holder_order_id,
+            ),
+        ) from exc
+    except MissingSegments as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=_error_detail(
+                "missing_segments",
+                str(exc),
+                anchor_seq=exc.window[config.WINDOW_HALF],
+                window=exc.window,
+                missing_seqs=exc.missing_seqs,
+                latest_seq=exc.latest_seq,
+            ),
+        ) from exc
+    except QuotaExceeded as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=_error_detail(
+                "quota_exceeded",
+                str(exc),
+                quota_segments=exc.limit,
+                used_segments=exc.used,
+                window=exc.window,
+                new_unique_seqs=exc.new_unique,
+                would_use_segments=exc.would_use,
+            ),
+        ) from exc
+
+    return JSONResponse(status_code=200, content=order)
 
 
 @app.get("/api/orders/{order_id}/download", tags=["orders"])
